@@ -14,19 +14,102 @@ with claim_start_end as (
 )
 
 , base as (
-  select distinct
+  select
     enc.claim_id,
     enc.patient_data_source_id,
     c.start_date,
     c.end_date,
-    enc.facility_id,
-    enc.discharge_disposition_code
+    max(nullif(trim(enc.facility_id), '')) as facility_id,
+    max(enc.discharge_disposition_code) as discharge_disposition_code
   from {{ ref('encounters__stg_medical_claim') }} enc
   inner join claim_start_end c 
     on enc.claim_id = c.claim_id
     and c.patient_data_source_id = enc.patient_data_source_id
   where
     enc.service_category_2 = 'emergency department' --both inst and prof
+  group by
+    enc.claim_id,
+    enc.patient_data_source_id,
+    c.start_date,
+    c.end_date
+)
+
+/* AN-4250: Impute NULL facility_id on ED claims when a unique facility NPI exists
+for the same patient on overlapping dates, or within +/- 1 day when no same-date
+facility claim exists. Leave NULL when 2+ facility NPIs qualify; mark all-NULL days
+so same-date NULL-only claims still group into one ED encounter without a fake NPI. */
+, same_date_facility as (
+  select
+    a.claim_id,
+    a.patient_data_source_id,
+    count(distinct b.facility_id) as n_same_date_npi,
+    min(b.facility_id) as same_date_npi
+  from base as a
+  inner join base as b
+    on b.patient_data_source_id = a.patient_data_source_id
+    and b.facility_id is not null
+    and b.start_date <= a.end_date
+    and b.end_date >= a.start_date
+  where a.facility_id is null
+  group by
+    a.claim_id,
+    a.patient_data_source_id
+)
+
+, near_date_facility as (
+  select
+    a.claim_id,
+    a.patient_data_source_id,
+    count(distinct b.facility_id) as n_near_npi,
+    min(b.facility_id) as near_npi
+  from base as a
+  inner join base as b
+    on b.patient_data_source_id = a.patient_data_source_id
+    and b.facility_id is not null
+    and b.start_date <= {{ dbt.dateadd(datepart='day', interval=1, from_date_or_timestamp='a.end_date') }}
+    and b.end_date >= {{ dbt.dateadd(datepart='day', interval=-1, from_date_or_timestamp='a.start_date') }}
+  where a.facility_id is null
+  group by
+    a.claim_id,
+    a.patient_data_source_id
+)
+
+, base_imputed as (
+  select
+    e.claim_id,
+    e.patient_data_source_id,
+    e.start_date,
+    e.end_date,
+    e.discharge_disposition_code,
+    case
+      when e.facility_id is not null then e.facility_id
+      when s.n_same_date_npi = 1 then s.same_date_npi
+      when coalesce(s.n_same_date_npi, 0) = 0 and n.n_near_npi = 1 then n.near_npi
+      else null
+    end as facility_id,
+    case
+      when e.facility_id is null
+        and (
+          s.n_same_date_npi = 1
+          or (coalesce(s.n_same_date_npi, 0) = 0 and n.n_near_npi = 1)
+        )
+      then 1
+      else 0
+    end as facility_id_imputed_flag,
+    case
+      when e.facility_id is null
+        and coalesce(s.n_same_date_npi, 0) = 0
+        and coalesce(n.n_near_npi, 0) = 0
+      then 1
+      else 0
+    end as is_all_null_day
+  from base as e
+  left join same_date_facility as s
+    on s.claim_id = e.claim_id
+    and s.patient_data_source_id = e.patient_data_source_id
+  left join near_date_facility as n
+    on n.claim_id = e.claim_id
+    and n.patient_data_source_id = e.patient_data_source_id
 )
 
 , add_row_num as (
@@ -37,8 +120,10 @@ with claim_start_end as (
     end_date,
     discharge_disposition_code,
     facility_id,
+    facility_id_imputed_flag,
+    is_all_null_day,
     row_number() over (partition by patient_data_source_id order by end_date, start_date, claim_id) as row_num
-  from base
+  from base_imputed
 )
 
 , check_for_merges_with_larger_row_num as (
@@ -56,6 +141,9 @@ with claim_start_end as (
       when aa.end_date <> bb.end_date
         and aa.end_date >= bb.start_date
         and aa.facility_id = bb.facility_id then 1
+      when aa.is_all_null_day = 1
+        and bb.is_all_null_day = 1
+        and aa.end_date >= bb.start_date then 1
       else 0
     end as merge_flag
   from add_row_num as aa
@@ -101,6 +189,7 @@ with claim_start_end as (
     , aa.end_date
     , aa.discharge_disposition_code
     , aa.facility_id
+    , aa.facility_id_imputed_flag
     , aa.row_num
     , case
         when bb.claim_id is null
@@ -146,6 +235,7 @@ with claim_start_end as (
     , aa.end_date
     , aa.discharge_disposition_code
     , aa.facility_id
+    , aa.facility_id_imputed_flag
     , aa.row_num
     , aa.close_flag
     , bb.min_closing_row
@@ -163,6 +253,7 @@ with claim_start_end as (
     , aa.end_date
     , aa.discharge_disposition_code
     , aa.facility_id
+    , aa.facility_id_imputed_flag
     , aa.row_num
     , aa.close_flag
     , aa.min_closing_row
@@ -180,6 +271,7 @@ select
   , end_date
   , discharge_disposition_code
   , facility_id
+  , facility_id_imputed_flag
   , row_number() over (partition by encounter_id order by start_date, end_date, claim_id) as encounter_claim_number
   , row_number() over (partition by encounter_id order by start_date desc, end_date desc, claim_id desc) as encounter_claim_number_desc
   , close_flag
